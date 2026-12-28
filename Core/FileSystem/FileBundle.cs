@@ -90,7 +90,7 @@
         private static string GetRelativePath(string path, string relativeRootPath)
         {
             var fullPath = Path.GetFullPath(path);
-            var fullRelativeRootPath = Path.GetFullPath(relativeRootPath + "\\");
+            var fullRelativeRootPath = Path.GetFullPath(relativeRootPath + Path.DirectorySeparatorChar);
             if (fullPath.StartsWith(fullRelativeRootPath))
             {
                 return fullPath.Substring(fullRelativeRootPath.Length);
