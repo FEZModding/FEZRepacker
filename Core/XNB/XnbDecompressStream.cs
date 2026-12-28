@@ -1,11 +1,12 @@
 using System.Text;
 
-using Microsoft.Xna.Framework.Content;
+using XCompress;
 
 namespace FEZRepacker.Core.XNB
 {
     /// <summary>
-    /// A stream for reading compressed XNB asset, including header. Data is decompressed progressively as it's needed.
+    /// A stream for reading compressed XNB assets, including the header.
+    /// The framed payload is decompressed once when reading reaches it.
     /// If an underlying stream does not contain compressed XNB asset, its content is simply copied over.
     /// </summary>
     public sealed class XnbDecompressStream : Stream
@@ -13,11 +14,10 @@ namespace FEZRepacker.Core.XNB
         private readonly Stream _source;
         private readonly bool _copyOriginalSource;
         private readonly MemoryStream _decompressionBuffer;
-        private readonly LzxDecoder? _decoder;
-        private readonly long _sourceEndPosition;
+        private readonly int _compressedSize;
         private readonly int _decompressedSize;
         private long _readPosition;
-        private long _sourcePosition;
+        private readonly long _sourcePosition;
         private bool _finished;
 
         public override bool CanRead => true;
@@ -41,9 +41,8 @@ namespace FEZRepacker.Core.XNB
                 return;
             }
             
-            _decoder = new LzxDecoder(16);
             _sourcePosition = source.Position;
-            _sourceEndPosition = _sourcePosition + compressedSize;
+            _compressedSize = compressedSize;
             _decompressedSize = decompressedSize;
         }
 
@@ -59,12 +58,20 @@ namespace FEZRepacker.Core.XNB
             }
             
             using var reader = new BinaryReader(_source, Encoding.UTF8, true);
-            compressedSize = reader.ReadInt32();
-            decompressedSize = reader.ReadInt32() + XnbHeader.Size;
-            
+            var fileSize = reader.ReadInt32();
+            var payloadSize = reader.ReadInt32();
+            var headerSize = XnbHeader.Size + sizeof(int);
+            if (fileSize < headerSize || payloadSize < 0 || payloadSize > int.MaxValue - XnbHeader.Size)
+            {
+                throw new XnbSerializationException("Invalid compressed XNB lengths.");
+            }
+
+            compressedSize = fileSize - headerSize;
+            decompressedSize = payloadSize + XnbHeader.Size;
             header.Flags &= ~XnbHeader.XnbFlags.Compressed;
             header.Write(_decompressionBuffer);
-            new BinaryWriter(_decompressionBuffer).Write(decompressedSize);
+            using var writer = new BinaryWriter(_decompressionBuffer, Encoding.UTF8, true);
+            writer.Write(decompressedSize);
 
             return true;
         }
@@ -77,10 +84,9 @@ namespace FEZRepacker.Core.XNB
             }
 
             int bytesRead = 0;
-
-            while (_decompressionBuffer.Length - _readPosition < count && !_finished)
+            if (!_finished && XnbHeader.Size - _readPosition < count)
             {
-                DecompressNextBlock();
+                DecompressPayload();
             }
 
             int decompressedBytesToReadCount = (int)Math.Min(count, _decompressionBuffer.Length - _readPosition);
@@ -95,53 +101,45 @@ namespace FEZRepacker.Core.XNB
             return bytesRead;
         }
 
-        private void DecompressNextBlock()
+        private void DecompressPayload()
         {
-            if (_sourcePosition >= _sourceEndPosition)
-            {
-                MarkFinished();
-                return;
-            }
-
             _source.Position = _sourcePosition;
-
-            // all of these shorts are big-endian
-            int flag = _source.ReadByte();
-            int frameSize, blockSize;
-            if (flag == 0xFF)
+            if (_compressedSize > _source.Length - _sourcePosition)
             {
-                frameSize = (_source.ReadByte() << 8) | _source.ReadByte();
-                blockSize = (_source.ReadByte() << 8) | _source.ReadByte();
-                _sourcePosition += 5;
-            }
-            else
-            {
-                frameSize = 0x8000;
-                blockSize = (flag << 8) | _source.ReadByte();
-                _sourcePosition += 2;
+                throw new XnbSerializationException("Incomplete compressed XNB payload");
             }
 
-            if (blockSize == 0 || frameSize == 0)
+            using var reader = new BinaryReader(_source, Encoding.UTF8, true);
+            var payload = reader.ReadBytes(_compressedSize);
+            if (payload.Length != _compressedSize)
             {
-                MarkFinished();
-                return;
+                throw new XnbSerializationException("Incomplete compressed XNB payload");
             }
 
-            _decompressionBuffer.Position = _decompressionBuffer.Length;
-            _decoder!.Decompress(_source, blockSize, _decompressionBuffer, frameSize);
-            _sourcePosition += blockSize;
-        }
+            using var compressedPayload = new MemoryStream(payload, writable: false);
+            var decoder = new Decompressor(compressedPayload, windowSize: 1 << 16);
+            var buffer = new byte[0x8000];
+            _decompressionBuffer.SetLength(XnbHeader.Size);
+            _decompressionBuffer.Position = XnbHeader.Size;
 
-        private void MarkFinished()
-        {
-            _finished = true;
-            var finalSize = _decompressionBuffer.Length;
-            if (finalSize != _decompressedSize)
+            int read;
+            while ((read = decoder.Read(buffer, 0, buffer.Length)) != 0)
+            {
+                if (read > _decompressedSize - _decompressionBuffer.Length)
+                {
+                    throw new XnbSerializationException("XNB decompression exceeded the declared payload size");
+                }
+
+                _decompressionBuffer.Write(buffer, 0, read);
+            }
+
+            if (_decompressionBuffer.Length != _decompressedSize)
             {
                 throw new XnbSerializationException(
-                    $"XNB decompression data size mismatch - expected {_decompressedSize}, got {finalSize}"
-                );
+                    $"XNB decompression data size mismatch - expected {_decompressedSize}, got {_decompressionBuffer.Length}");
             }
+
+            _finished = true;
         }
 
         protected override void Dispose(bool disposing)
